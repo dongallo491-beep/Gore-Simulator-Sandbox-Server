@@ -10,16 +10,28 @@ const { WebSocketServer } = require('ws');
 
 const PORT = process.env.PORT || 8080;
 const TICK = 100;            // ms between position updates
-const MAX_ROOM = 200;        // players per room
+const MAX_ROOM = 100;        // players per room (the creator picks 2..100)
 const NEAR = 1600;           // m: in big rooms each player only gets players this close (planes always)
-const PUBLIC = path.join(__dirname, 'public');
+const PUBLIC = fs.existsSync(path.join(__dirname, 'public', 'index.html')) ? path.join(__dirname, 'public') : __dirname;
 
 // ---------------------------------------------------------------- static files + health
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.png': 'image/png', '.json': 'application/json' };
 const server = http.createServer((req, res) => {
   const url = decodeURIComponent((req.url || '/').split('?')[0]);
+  if (url === '/rooms') {
+    const list = [];
+    for (const r of rooms.values()) {
+      if (r.priv || (!r.members.size && r.code !== 'MUNDO')) continue;
+      let map = r.map || ''; for (const c of r.members.values()) if (c.st && typeof c.st.m === 'string') { map = c.st.m; break; }
+      r.map = map;
+      list.push({ code: r.code, name: r.code === 'MUNDO' ? 'Mundo público' : (r.name || 'Partida ' + r.code), players: r.members.size, max: r.max, map, lock: !!r.pw, rules: r.rules, age: Math.round((Date.now() - r.born) / 60000) });
+    }
+    list.sort((a, b) => (b.code === 'MUNDO') - (a.code === 'MUNDO') || b.players - a.players);
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' }); res.end(JSON.stringify({ rooms: list.slice(0, 100), players: clients.size })); return;
+  }
   if (url === '/gss.json') { res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' }); res.end(JSON.stringify({ ws: true, rooms: rooms.size, players: clients.size })); return; }
-  const file = path.join(PUBLIC, url === '/' ? 'index.html' : url);
+  if (url !== '/' && url !== '/index.html') { res.writeHead(404); res.end('No encontrado'); return; }
+  const file = path.join(PUBLIC, 'index.html');
   if (!file.startsWith(PUBLIC)) { res.writeHead(403); res.end(); return; }
   fs.readFile(file, (err, data) => {
     if (err) { res.writeHead(404); res.end('No encontrado'); return; }
@@ -33,7 +45,7 @@ const clients = new Set();
 let nextId = 1;
 function getRoom(code, create) {
   let r = rooms.get(code);
-  if (!r && create) { r = { code, members: new Map(), pieces: new Map(), spawns: new Map(), misc: new Map(), empty: 0 }; rooms.set(code, r); }
+  if (!r && create) { r = { code, members: new Map(), pieces: new Map(), spawns: new Map(), misc: new Map(), empty: 0, born: Date.now(), name: '', priv: false, map: '', max: MAX_ROOM, pw: '', rules: {} }; rooms.set(code, r); }
   return r;
 }
 // remember the lasting parts of the world
@@ -81,10 +93,16 @@ wss.on('connection', (ws) => {
       if (d.mode === 'create' && r && r.members.size) { send(ws, { t: 'taken' }); return; }
       if (d.mode === 'join' && !r && code !== 'MUNDO') { send(ws, { t: 'nogame' }); return; }
       r = getRoom(code, true);
-      if (r.members.size >= MAX_ROOM) { send(ws, { t: 'full' }); return; }
       const host = r.members.size === 0;
+      if (host && code !== 'MUNDO' && d.mode === 'create') {
+        r.name = String(d.name || '').replace(/[<>]/g, '').trim().slice(0, 24); r.priv = !!d.priv;
+        r.max = Math.max(2, Math.min(MAX_ROOM, Math.round(+d.max) || 16)); r.pw = String(d.pw || '').slice(0, 20);
+        const R = d.rules && typeof d.rules === 'object' ? d.rules : {}; r.rules = { pvp: R.pvp !== false, veh: R.veh !== false, build: R.build !== false };
+        if (typeof d.map === 'string') r.map = d.map.slice(0, 20);
+      } else if (r.pw && String(d.pw || '') !== r.pw) { send(ws, { t: 'badpw', room: code }); return; }
+      if (r.members.size >= r.max) { send(ws, { t: 'full' }); return; }
       r.members.set(c.id, c); c.room = r; r.empty = 0;
-      send(ws, { t: 'joined', room: code, host, n: r.members.size });
+      send(ws, { t: 'joined', room: code, host, n: r.members.size, rules: r.rules, name: r.name, max: r.max, map: r.map });
       const h = history(r); for (let i = 0; i < h.length; i += 60) send(ws, { t: 'hist', list: h.slice(i, i + 60) });
     } else if (d.t === 's' && c.room && d.st && typeof d.st === 'object') {
       c.st = d.st;
