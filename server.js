@@ -102,7 +102,7 @@ wss.on('connection', (ws) => {
       } else if (r.pw && String(d.pw || '') !== r.pw) { send(ws, { t: 'badpw', room: code }); return; }
       if (r.members.size >= r.max) { send(ws, { t: 'full' }); return; }
       r.members.set(c.id, c); c.room = r; r.empty = 0;
-      send(ws, { t: 'joined', room: code, host, n: r.members.size, rules: r.rules, name: r.name, max: r.max, map: r.map });
+      send(ws, { t: 'joined', room: code, host, n: r.members.size, rules: r.rules, name: r.name, max: r.max, map: r.map, now: Date.now() });
       const h = history(r); for (let i = 0; i < h.length; i += 60) send(ws, { t: 'hist', list: h.slice(i, i + 60) });
     } else if (d.t === 's' && c.room && d.st && typeof d.st === 'object') {
       c.st = d.st;
@@ -111,6 +111,8 @@ wss.on('connection', (ws) => {
       record(c.room, d.m);
       const out = JSON.stringify({ t: 'm', m: d.m });
       for (const o of c.room.members.values()) if (o !== c) send(o.ws, out);
+    } else if (d.t === 'rq' && c.room) {
+      const h = history(c.room); for (let i = 0; i < h.length; i += 60) send(ws, { t: 'hist', list: h.slice(i, i + 60) });
     } else if (d.t === 'leave') leave(c);
   });
   ws.on('close', () => { leave(c); clients.delete(c); });
