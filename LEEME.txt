@@ -1,0 +1,30 @@
+GORE SIMULATOR SANDBOX — SERVIDOR MULTIJUGADOR (Node.js)
+
+Qué hace
+- Sirve el juego en la misma dirección (la página principal es el juego).
+- Multijugador por WebSocket en /ws. Hasta 200 jugadores por partida.
+- Salas por código, más un mundo público llamado MUNDO, siempre abierto.
+- Guarda lo que se construye, se crea y se destruye. El que entra tarde ve el mismo mundo que los demás.
+- En partidas de más de 24 jugadores, a cada uno le manda solo los jugadores cercanos (a menos de 1,6 km) y todos los que vuelan.
+
+Probarlo en tu PC
+1. Instala Node.js 18 o más nuevo.
+2. En esta carpeta ejecuta:  npm install
+3. Después ejecuta:  npm start
+4. Abre http://localhost:8080 en el navegador.
+
+Subirlo a internet (gratis o barato)
+Netlify NO sirve para esto, porque no mantiene conexiones WebSocket. Usa una de estas opciones:
+- Render.com: New > Web Service, sube esta carpeta a GitHub y conéctala.
+  Build command: npm install
+  Start command: npm start
+- Railway.app o Fly.io: funcionan igual, con "npm start".
+El servidor usa el puerto que le da la plataforma (variable PORT).
+
+Cómo se conectan los jugadores
+- Si abren el juego desde la dirección del servidor, se conecta solo.
+- Si abren el juego desde otro lado (Netlify, el archivo, Claude), van a Multijugador > Servidor dedicado, escriben la dirección (por ejemplo tu-juego.onrender.com) y tocan Usar.
+- Si no hay servidor, el juego sigue usando la conexión directa entre jugadores como antes.
+
+Actualizar el juego
+Reemplaza public/index.html por el gore.html nuevo y vuelve a subir.
