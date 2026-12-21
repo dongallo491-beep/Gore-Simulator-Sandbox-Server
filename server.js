@@ -1,149 +1,59 @@
-// Gore Simulator Sandbox — multiplayer server (Node.js)
-// Serves the game (public/index.html) and relays play over WebSocket at /ws.
-// Rooms by code; a shared public world called MUNDO. The server keeps what was built,
-// spawned and destroyed so anyone who arrives later sees the same world.
+// Servidor del Mapa de supervivencia. No necesita instalar nada: solo Node.js.
+// Sirve index.html y coordina las salas por WebSocket en /ws
 'use strict';
-const http = require('http');
-const fs = require('fs');
-const path = require('path');
-const { WebSocketServer } = require('ws');
+const http = require('http'), fs = require('fs'), path = require('path'), zlib = require('zlib'), crypto = require('crypto');
+const PORT = process.env.PORT || 8080, MAX_SALA = 24, MAX_TOTAL = 200, MUNDO = 4096;
+const ACC = new Set(['Saltar', 'HachaSaltar', 'AtaqueRapido', 'SacarHacha', 'GuardarHacha']);
 
-const PORT = process.env.PORT || 8080;
-const TICK = 100;            // ms between position updates
-const MAX_ROOM = 100;        // players per room (the creator picks 2..100)
-const NEAR = 1600;           // m: in big rooms each player only gets players this close (planes always)
-const PUBLIC = fs.existsSync(path.join(__dirname, 'public', 'index.html')) ? path.join(__dirname, 'public') : __dirname;
-
-// ---------------------------------------------------------------- static files + health
-const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.png': 'image/png', '.json': 'application/json' };
-const server = http.createServer((req, res) => {
-  const url = decodeURIComponent((req.url || '/').split('?')[0]);
-  if (url === '/rooms') {
-    const list = [];
-    for (const r of rooms.values()) {
-      if (r.priv || (!r.members.size && r.code !== 'MUNDO')) continue;
-      let map = r.map || ''; for (const c of r.members.values()) if (c.st && typeof c.st.m === 'string') { map = c.st.m; break; }
-      r.map = map;
-      list.push({ code: r.code, name: r.code === 'MUNDO' ? 'Mundo público' : (r.name || 'Partida ' + r.code), players: r.members.size, max: r.max, map, lock: !!r.pw, rules: r.rules, age: Math.round((Date.now() - r.born) / 60000) });
-    }
-    list.sort((a, b) => (b.code === 'MUNDO') - (a.code === 'MUNDO') || b.players - a.players);
-    res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' }); res.end(JSON.stringify({ rooms: list.slice(0, 100), players: clients.size })); return;
-  }
-  if (url === '/gss.json') { res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' }); res.end(JSON.stringify({ ws: true, rooms: rooms.size, players: clients.size })); return; }
-  if (url !== '/' && url !== '/index.html') { res.writeHead(404); res.end('No encontrado'); return; }
-  const file = path.join(PUBLIC, 'index.html');
-  if (!file.startsWith(PUBLIC)) { res.writeHead(403); res.end(); return; }
-  fs.readFile(file, (err, data) => {
-    if (err) { res.writeHead(404); res.end('No encontrado'); return; }
-    res.writeHead(200, { 'Content-Type': TYPES[path.extname(file)] || 'application/octet-stream' }); res.end(data);
-  });
+// ---------- pagina ----------
+const archivo = [path.join(__dirname, 'index.html'), path.join(__dirname, 'public', 'index.html')].find(f => fs.existsSync(f));
+const html = archivo ? fs.readFileSync(archivo) : Buffer.from('Falta index.html'), gz = zlib.gzipSync(html, { level: 6 }), tag = '"' + crypto.createHash('sha1').update(html).digest('hex').slice(0, 16) + '"';
+const srv = http.createServer((q, r) => {
+  const u = q.url.split('?')[0];
+  if (u === '/salud') { r.writeHead(200, { 'Content-Type': 'application/json' }); return r.end(JSON.stringify({ juego: 'mapa-supervivencia', jugadores: total })); }
+  if (u !== '/' && u !== '/index.html') { r.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); return r.end('No encontrado'); }
+  const h = { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache', ETag: tag, Vary: 'Accept-Encoding' };
+  if (q.headers['if-none-match'] === tag || q.headers['if-none-match'] === 'W/' + tag) { r.writeHead(304, h); return r.end(); }
+  const z = /\bgzip\b/.test(q.headers['accept-encoding'] || ''), b = z ? gz : html; if (z) h['Content-Encoding'] = 'gzip'; h['Content-Length'] = b.length;
+  r.writeHead(archivo ? 200 : 500, h); r.end(q.method === 'HEAD' ? undefined : b);
 });
 
-// ---------------------------------------------------------------- rooms
-const rooms = new Map();   // code -> room
-const clients = new Set();
-let nextId = 1;
-function getRoom(code, create) {
-  let r = rooms.get(code);
-  if (!r && create) { r = { code, members: new Map(), pieces: new Map(), spawns: new Map(), misc: new Map(), empty: 0, born: Date.now(), name: '', priv: false, map: '', max: MAX_ROOM, pw: '', rules: {} }; rooms.set(code, r); }
-  return r;
-}
-// remember the lasting parts of the world
-function record(r, m) {
-  const k = m.k;
-  if (k === 'bpl' && Array.isArray(m.L)) { for (const q of m.L.slice(0, 80)) if (Array.isArray(q) && typeof q[0] === 'string') r.pieces.set(q[0], q); }
-  else if (k === 'bd' && typeof m.uid === 'string') r.pieces.delete(m.uid);
-  else if ((k === 'spawnN' || k === 'spawnO' || k === 'spawnV' || k === 'spawnT') && typeof m.uid === 'string') r.spawns.set(m.uid, m);
-  else if (k === 'odel' && typeof m.uid === 'string') { r.spawns.delete(m.uid); for (const p of ['frz', 'osc', 'smv']) r.misc.delete(p + m.uid); }
-  else if (k === 'vboom' && typeof m.uid === 'string') { r.spawns.delete(m.uid); r.misc.set('vboom' + m.uid, m); }
-  else if (k === 'bomb' && typeof m.id === 'string') r.misc.set('bomb' + m.id, m);
-  else if ((k === 'bdel') && typeof m.id === 'string') r.misc.delete('bomb' + m.id);
-  else if (k === 'xb' && typeof m.bid === 'string') r.misc.delete('bomb' + m.bid);
-  else if ((k === 'ramp' || k === 'frz' || k === 'osc' || k === 'smv') && typeof m.uid === 'string') r.misc.set(k + m.uid, m);
-  if (r.pieces.size > 3000) r.pieces.delete(r.pieces.keys().next().value);
-  if (r.spawns.size > 600) r.spawns.delete(r.spawns.keys().next().value);
-  if (r.misc.size > 1500) r.misc.delete(r.misc.keys().next().value);
-}
-function history(r) {
-  const out = [];
-  const P = [...r.pieces.values()]; for (let i = 0; i < P.length; i += 40) out.push({ k: 'bpl', L: P.slice(i, i + 40), from: 'srv' });
-  for (const m of r.spawns.values()) out.push(m);
-  for (const m of r.misc.values()) out.push(m);
-  return out;
-}
-const send = (ws, o) => { if (ws.readyState === 1) { try { ws.send(typeof o === 'string' ? o : JSON.stringify(o)); } catch (e) {} } };
-
-// ---------------------------------------------------------------- sockets
-const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 64 * 1024, perMessageDeflate: { threshold: 1024 } });
-wss.on('connection', (ws) => {
-  const c = { ws, id: 'p' + nextId++, room: null, st: null, rate: 0, rateT: Date.now(), alive: true };
-  clients.add(c);
-  send(ws, { t: 'hello', id: c.id });
-  ws.on('pong', () => { c.alive = true; });
-  ws.on('message', (buf) => {
-    let d; try { d = JSON.parse(buf); } catch (e) { return; }
-    if (!d || typeof d !== 'object') return;
-    // flood guard
-    const now = Date.now(); if (now - c.rateT > 1000) { c.rateT = now; c.rate = 0; } if (++c.rate > 120) return;
-    if (d.t === 'join') {
-      leave(c);
-      const code = String(d.room || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
-      if (code.length < 4) { send(ws, { t: 'nogame' }); return; }
-      let r = rooms.get(code);
-      if (d.mode === 'create' && r && r.members.size) { send(ws, { t: 'taken' }); return; }
-      if (d.mode === 'join' && !r && code !== 'MUNDO') { send(ws, { t: 'nogame' }); return; }
-      r = getRoom(code, true);
-      const host = r.members.size === 0;
-      if (host && code !== 'MUNDO' && d.mode === 'create') {
-        r.name = String(d.name || '').replace(/[<>]/g, '').trim().slice(0, 24); r.priv = !!d.priv;
-        r.max = Math.max(2, Math.min(MAX_ROOM, Math.round(+d.max) || 16)); r.pw = String(d.pw || '').slice(0, 20);
-        const R = d.rules && typeof d.rules === 'object' ? d.rules : {}; r.rules = { pvp: R.pvp !== false, veh: R.veh !== false, build: R.build !== false };
-        if (typeof d.map === 'string') r.map = d.map.slice(0, 20);
-      } else if (r.pw && String(d.pw || '') !== r.pw) { send(ws, { t: 'badpw', room: code }); return; }
-      if (r.members.size >= r.max) { send(ws, { t: 'full' }); return; }
-      r.members.set(c.id, c); c.room = r; r.empty = 0;
-      send(ws, { t: 'joined', room: code, host, n: r.members.size, rules: r.rules, name: r.name, max: r.max, map: r.map, now: Date.now() });
-      const h = history(r); for (let i = 0; i < h.length; i += 60) send(ws, { t: 'hist', list: h.slice(i, i + 60) });
-    } else if (d.t === 's' && c.room && d.st && typeof d.st === 'object') {
-      c.st = d.st;
-    } else if (d.t === 'm' && c.room && d.m && typeof d.m === 'object' && typeof d.m.k === 'string') {
-      d.m.from = c.id;
-      record(c.room, d.m);
-      const out = JSON.stringify({ t: 'm', m: d.m });
-      for (const o of c.room.members.values()) if (o !== c) send(o.ws, out);
-    } else if (d.t === 'rq' && c.room) {
-      const h = history(c.room); for (let i = 0; i < h.length; i += 60) send(ws, { t: 'hist', list: h.slice(i, i + 60) });
-    } else if (d.t === 'leave') leave(c);
-  });
-  ws.on('close', () => { leave(c); clients.delete(c); });
+// ---------- WebSocket minimo ----------
+const marco = (d, op = 1) => { const b = Buffer.isBuffer(d) ? d : Buffer.from(d), n = b.length; const h = n < 126 ? Buffer.from([128 | op, n]) : n < 65536 ? Buffer.from([128 | op, 126, n >> 8, n & 255]) : (() => { const x = Buffer.alloc(10); x[0] = 128 | op; x[1] = 127; x.writeUInt32BE(0, 2); x.writeUInt32BE(n, 6); return x; })(); return Buffer.concat([h, b]); };
+srv.on('upgrade', (q, s) => {
+  const k = q.headers['sec-websocket-key']; if (q.url.split('?')[0] !== '/ws' || !k || total >= MAX_TOTAL) return s.destroy();
+  s.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + crypto.createHash('sha1').update(k + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64') + '\r\n\r\n');
+  s.setNoDelay(true); s.setTimeout(0); total++;
+  const c = { s, id: ++ids, vivo: Date.now(), cupo: 60, sala: null, n: '', p: null, nuevo: false, fin: false, manda(m) { if (!c.fin && s.writable && s.writableLength < 262144) s.write(marco(m)); } };
+  const cerrar = () => { if (c.fin) return; c.fin = true; total--; clientes.delete(c); salir(c); s.destroy(); }; c.cerrar = cerrar; clientes.add(c);
+  let buf = Buffer.alloc(0);
+  s.on('data', d => { buf = buf.length ? Buffer.concat([buf, d]) : d; if (buf.length > 16384) return cerrar();
+    while (buf.length >= 2 && !c.fin) { const op = buf[0] & 15; let n = buf[1] & 127, o = 2; if (!(buf[1] & 128) || !(buf[0] & 128) || n === 127) return cerrar(); if (n === 126) { if (buf.length < 4) return; n = buf.readUInt16BE(2); o = 4; } if (n > 2048) return cerrar(); if (buf.length < o + 4 + n) return;
+      const m = buf.subarray(o, o + 4), b = Buffer.from(buf.subarray(o + 4, o + 4 + n)); for (let i = 0; i < n; i++) b[i] ^= m[i & 3]; buf = buf.subarray(o + 4 + n); c.vivo = Date.now();
+      if (op === 8) return cerrar(); if (op === 9) { s.write(marco(b, 10)); continue; } if (op !== 1) continue; if (--c.cupo < 0) return cerrar(); let j; try { j = JSON.parse(b.toString()); } catch { continue; } if (j && typeof j === 'object') try { mensaje(c, j); } catch (e) { console.error(e); } } });
+  s.on('close', cerrar); s.on('error', cerrar); s.on('end', cerrar);
 });
-function leave(c) {
-  const r = c.room; if (!r) return;
-  r.members.delete(c.id); c.room = null; c.st = null;
-  const out = JSON.stringify({ t: 'gone', id: c.id });
-  for (const o of r.members.values()) send(o.ws, out);
+
+// ---------- salas ----------
+let total = 0, ids = 0; const clientes = new Set(), salas = new Map();
+const LETRAS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const codigo = () => { let c; do { c = Array.from({ length: 4 }, () => LETRAS[crypto.randomInt(LETRAS.length)]).join(''); } while (salas.has(c)); return c; };
+const num = (v, a, b) => Number.isFinite(v) ? Math.min(b, Math.max(a, v)) : null;
+function posicion(p) { if (!Array.isArray(p) || p.length !== 8) return null; const o = [num(p[0], 0, MUNDO), num(p[1], 0, MUNDO), num(p[2], -10, 10), num(p[3], -2, 2), num(p[4], 0, 6), num(p[5], 0, 7), num(p[6], -4, 4), num(p[7], 0, 1e9)]; if (o.includes(null)) return null; o[5] |= 0; o[7] |= 0; return o; }
+const ficha = c => ({ id: c.id, n: c.n, p: c.p });
+function aTodos(sala, m, menos) { const t = JSON.stringify(m); for (const o of sala.j) if (o !== menos) o.manda(t); }
+function salir(c) { const s = c.sala; if (!s) return; c.sala = null; s.j.delete(c); aTodos(s, { t: 'chau', id: c.id }); if (!s.j.size && s.cod !== 'MUNDO') { s.vacia = Date.now(); } }
+function mensaje(c, m) {
+  if (m.t === 'entrar') { if (c.sala) return; const p = posicion(m.p); if (!p) return; let cod = typeof m.sala === 'string' ? m.sala.toUpperCase().slice(0, 6) : '';
+    if (!cod) { if (salas.size > 300) return c.manda(JSON.stringify({ t: 'no', m: 'Hay demasiadas salas abiertas. Probá en un rato.' })); cod = codigo(); salas.set(cod, { cod, j: new Set() }); } else if (!salas.has(cod) && (cod === 'MUNDO' || (m.re === 1 && salas.size <= 300 && /^[A-Z0-9]{4}$/.test(cod)))) salas.set(cod, { cod, j: new Set() });
+    const s = salas.get(cod); if (!s) return c.manda(JSON.stringify({ t: 'no', m: 'No existe la sala ' + cod.replace(/[^A-Z0-9]/g, '') + '. Revisá el código.' })); if (s.j.size >= MAX_SALA) return c.manda(JSON.stringify({ t: 'no', m: 'La sala está llena.' }));
+    c.n = (typeof m.n === 'string' ? m.n : '').replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, '').trim().slice(0, 14) || 'Superviviente'; c.p = p; c.manda(JSON.stringify({ t: 'hola', id: c.id, sala: cod, j: [...s.j].map(ficha) })); aTodos(s, { t: 'nuevo', j: ficha(c) }); s.j.add(c); c.sala = s; return; }
+  if (!c.sala) return;
+  if (m.t === 'p') { const p = posicion(m.p); if (p) { c.p = p; c.nuevo = true; } }
+  else if (m.t === 'a' && ACC.has(m.n)) aTodos(c.sala, { t: 'a', id: c.id, n: m.n }, c);
 }
-
-// ---------------------------------------------------------------- position updates
-setInterval(() => {
-  for (const [code, r] of rooms) {
-    if (!r.members.size) { if (++r.empty > 10 * 60 * 1000 / TICK && code !== 'MUNDO') rooms.delete(code); continue; }
-    const list = []; for (const c of r.members.values()) if (c.st) list.push({ id: c.id, st: c.st });
-    if (r.members.size <= 24) {
-      const all = JSON.stringify({ t: 'all', list });
-      for (const c of r.members.values()) send(c.ws, all);
-    } else {
-      // big rooms: each player gets the players near them, plus everyone flying
-      for (const c of r.members.values()) {
-        const me = c.st && Array.isArray(c.st.p) ? c.st.p : null;
-        const near = me ? list.filter((x) => { const p = x.st.p; if (!Array.isArray(p) || x.st.m !== c.st.m) return false; if (x.st.k === 'jet' || x.st.k === 'avion' || x.st.k === 'ufo' || x.st.k === 'heli') return true; const dx = p[0] - me[0], dz = p[2] - me[2]; return dx * dx + dz * dz < NEAR * NEAR; }) : list;
-        send(c.ws, { t: 'all', list: near });
-      }
-    }
-  }
-}, TICK);
-// drop dead connections
-setInterval(() => { for (const c of clients) { if (!c.alive) { try { c.ws.terminate(); } catch (e) {} continue; } c.alive = false; try { c.ws.ping(); } catch (e) {} } }, 15000);
-
-getRoom('MUNDO', true);
-server.listen(PORT, () => console.log('Gore Simulator Sandbox: servidor en el puerto ' + PORT));
+const t0 = Date.now();
+setInterval(() => { const T = Date.now() - t0; for (const s of salas.values()) { const p = []; for (const c of s.j) if (c.nuevo) { c.nuevo = false; p.push([c.id, ...c.p]); } if (!p.length) continue; const t = marco(JSON.stringify({ t: 's', T, p })); for (const c of s.j) if (c.s.writable && c.s.writableLength < 65536) c.s.write(t); } }, 66);
+setInterval(() => { for (const c of clientes) c.cupo = Math.min(60, c.cupo + 40); }, 1000);
+setInterval(() => { const a = Date.now(); for (const c of clientes) { if (a - c.vivo > 45000) c.cerrar(); else c.s.write(marco('', 9)); } for (const [k, s] of salas) if (k !== 'MUNDO' && !s.j.size && a - s.vacia > 600000) salas.delete(k); }, 15000);
+srv.listen(PORT, () => console.log('Mapa de supervivencia en el puerto ' + PORT));
