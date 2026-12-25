@@ -312,10 +312,59 @@ function auth(q, r, u) {
     return true; }
   return false;
 }
+// ---------- cuentas del juego ----------
+const RU = (process.env.UPSTASH_REDIS_REST_URL || '').replace(/\/$/, ''), RT = process.env.UPSTASH_REDIS_REST_TOKEN || '', ARCH = path.join(process.env.DATA_DIR || __dirname, 'cuentas.json');
+const redis = cmd => new Promise((ok, no) => { const b = JSON.stringify(cmd), rq = https.request(new URL(RU), { method: 'POST', timeout: 8000, headers: { Authorization: 'Bearer ' + RT, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(b) } }, rs => { let d = ''; rs.setEncoding('utf8'); rs.on('data', x => d += x); rs.on('end', () => { try { const j = JSON.parse(d); j.error ? no(new Error(j.error)) : ok(j.result); } catch (e) { no(e); } }); }); rq.on('error', no); rq.on('timeout', () => rq.destroy(new Error('tiempo'))); rq.end(b); });
+let LOCAL = { k: {} }; if (!RU) { try { LOCAL = JSON.parse(fs.readFileSync(ARCH, 'utf8')); if (!LOCAL.k) LOCAL = { k: {} }; } catch {} }
+let guardaT = null; const guardaLocal = () => { clearTimeout(guardaT); guardaT = setTimeout(() => { try { fs.writeFileSync(ARCH + '.tmp', JSON.stringify(LOCAL)); fs.renameSync(ARCH + '.tmp', ARCH); } catch (e) { console.error('cuentas.json', e.message); } }, 300); };
+const DB = { get: k => RU ? redis(['GET', k]) : Promise.resolve(LOCAL.k[k] ?? null), nuevo: (k, v) => RU ? redis(['SET', k, v, 'NX']).then(x => x === 'OK') : Promise.resolve(Object.hasOwn(LOCAL.k, k) ? false : (LOCAL.k[k] = v, guardaLocal(), true)), del: k => RU ? redis(['DEL', k]) : Promise.resolve((delete LOCAL.k[k], guardaLocal(), 1)) };
+let CLAVE_CU = process.env.CLAVE_SESION || ''; const claveLista = (async () => { if (CLAVE_CU) return; try { await DB.nuevo('clave', crypto.randomBytes(32).toString('hex')); CLAVE_CU = await DB.get('clave'); } catch (e) { console.error('clave', e.message); } if (!CLAVE_CU) CLAVE_CU = crypto.randomBytes(32).toString('hex'); })();
+const firmaCu = o => { const x = Buffer.from(JSON.stringify(o)).toString('base64url'); return x + '.' + crypto.createHmac('sha256', CLAVE_CU).update(x).digest('base64url'); };
+const leeCu = t => { if (typeof t !== 'string' || t.length > 600 || !CLAVE_CU) return null; const [x, f] = t.split('.'); if (!x || !f) return null; const e = crypto.createHmac('sha256', CLAVE_CU).update(x).digest(); let g; try { g = Buffer.from(f, 'base64url'); } catch { return null; } if (g.length !== e.length || !crypto.timingSafeEqual(g, e)) return null; try { const o = JSON.parse(Buffer.from(x, 'base64url').toString()); return o && typeof o.n === 'string' && typeof o.k === 'string' ? o : null; } catch { return null; } };
+const hashear = (p, sal) => new Promise((ok, no) => crypto.scrypt(p, sal, 32, { N: 16384, r: 8, p: 1 }, (e, k) => e ? no(e) : ok(k)));
+const NOMOK = /^[A-Za-z0-9_.\- áéíóúÁÉÍÓÚñÑüÜ]{3,14}$/, CORREOK = /^[^\s@<>"']{1,40}@[^\s@<>"']{1,40}\.[a-z]{2,10}$/i;
+const fallos = new Map(); setInterval(() => { const t = Date.now(); for (const [k, v] of fallos) if (t - v.t > 6e5) fallos.delete(k); }, 6e4).unref();
+const ipDe = q => String(q.headers['x-forwarded-for'] || q.socket.remoteAddress || '').split(',')[0].trim();
+const leerCuerpo = q => new Promise((ok, no) => { let d = ''; q.setEncoding('utf8'); q.on('data', x => { d += x; if (d.length > 4096) { no(new Error('grande')); q.destroy(); } }); q.on('end', () => { try { ok(JSON.parse(d || '{}')); } catch { ok({}); } }); q.on('error', no); });
+async function cuentas(q, r, u) {
+  const h = { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'Content-Type', 'Access-Control-Allow-Methods': 'GET, POST, OPTIONS', 'Cache-Control': 'no-store' };
+  const di = (o, st = 200) => { r.writeHead(st, h); r.end(JSON.stringify(o)); };
+  if (q.method === 'OPTIONS') { r.writeHead(204, h); return r.end(); }
+  await claveLista;
+  if (u === '/cuenta/yo') { const o = leeCu(new URL(q.url, 'http://x').searchParams.get('tk')); if (!o) return di({ no: 1 }); const c = await DB.get('cu:' + o.k); if (!c) return di({ no: 1 }); let j; try { j = JSON.parse(c); } catch { return di({ no: 1 }); } if (j.v !== o.v) return di({ no: 1 }); return di({ ok: 1, n: j.n, c: j.c ? 1 : 0 }); }
+  if (q.method !== 'POST') return di({ e: 'Pedido inválido.' }, 405);
+  const ip = ipDe(q), fa = fallos.get(ip); if (fa && fa.n >= 12 && Date.now() - fa.t < 6e5) return di({ e: 'Demasiados intentos. Esperá 10 minutos y probá de nuevo.' });
+  const falla = e => { const f = fallos.get(ip) || { n: 0, t: Date.now() }; f.n++; f.t = Date.now(); fallos.set(ip, f); return di({ e }); };
+  let m; try { m = await leerCuerpo(q); } catch { return di({ e: 'Pedido inválido.' }, 413); }
+  if (u === '/cuenta/crear') {
+    const n = typeof m.n === 'string' ? m.n.trim().replace(/\s+/g, ' ') : '', c = typeof m.c === 'string' ? m.c.trim().toLowerCase() : '', pw = typeof m.p === 'string' ? m.p : '';
+    if (!NOMOK.test(n)) return di({ e: 'El nombre tiene que tener de 3 a 14 letras o números.', campo: 'n' });
+    if (c && !CORREOK.test(c)) return di({ e: 'El correo no es válido.', campo: 'c' });
+    if (pw.length < 6 || pw.length > 64) return di({ e: 'La contraseña tiene que tener de 6 a 64 caracteres.', campo: 'p' });
+    const f = fallos.get('crear:' + ip); if (f && f.n >= 8 && Date.now() - f.t < 36e5) return di({ e: 'Creaste muchas cuentas. Probá más tarde.' });
+    const k = n.toLowerCase(), sal = crypto.randomBytes(16), hs = (await hashear(pw, sal)).toString('base64'), v = crypto.randomBytes(6).toString('hex');
+    const rec = JSON.stringify({ n, c, s: sal.toString('base64'), h: hs, v, t: Date.now() });
+    if (c && !(await DB.nuevo('ce:' + c, k))) return di({ e: 'Ese correo ya tiene una cuenta. Iniciá sesión.', campo: 'c' });
+    if (!(await DB.nuevo('cu:' + k, rec))) { if (c) await DB.del('ce:' + c); return di({ e: 'Ese nombre ya está usado. Probá con otro.', campo: 'n' }); }
+    { const g = fallos.get('crear:' + ip) || { n: 0, t: Date.now() }; g.n++; g.t = Date.now(); fallos.set('crear:' + ip, g); }
+    return di({ ok: 1, n, tk: firmaCu({ k, n, v }) });
+  }
+  if (u === '/cuenta/entrar') {
+    let id = typeof m.u === 'string' ? m.u.trim().toLowerCase().replace(/\s+/g, ' ') : ''; const pw = typeof m.p === 'string' ? m.p : '';
+    if (!id || !pw || id.length > 90 || pw.length > 64) return di({ e: 'Escribí tu nombre o correo y tu contraseña.' });
+    if (id.includes('@')) { const k = await DB.get('ce:' + id); if (!k) return falla('El nombre, el correo o la contraseña no son correctos.'); id = k; }
+    const t = await DB.get('cu:' + id); let j = null; try { j = t && JSON.parse(t); } catch {}
+    const sal = j ? Buffer.from(j.s, 'base64') : crypto.randomBytes(16), hs = await hashear(pw, sal);
+    if (!j || !crypto.timingSafeEqual(hs, Buffer.from(j.h, 'base64'))) return falla('El nombre, el correo o la contraseña no son correctos.');
+    fallos.delete(ip); return di({ ok: 1, n: j.n, tk: firmaCu({ k: id, n: j.n, v: j.v }) });
+  }
+  return di({ e: 'No encontrado' }, 404);
+}
 const srv = http.createServer((q, r) => {
   const u = q.url.split('?')[0];
+  if (u.startsWith('/cuenta/')) return void cuentas(q, r, u).catch(e => { console.error('cuentas', e.message); if (!r.headersSent) { r.writeHead(500, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' }); r.end(JSON.stringify({ e: 'El servidor tuvo un problema. Probá de nuevo en un rato.' })); } });
   if (u.startsWith('/auth/') || u === '/privacidad' || u === '/borrar-datos') { if (auth(q, r, u) !== false) return; }
-  if (u === '/version') { r.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' }); return r.end('Corrode servidor 1.0.4 (inicio de sesion con Google y Facebook) 2026-12-25'); }
+  if (u === '/version') { r.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' }); return r.end('Corrode servidor 1.0.5 (cuentas con nombre y contrasena, ' + (RU ? 'guardadas en Upstash' : 'guardadas en archivo') + ') 2026-12-25'); }
   if (u === '/salud') { r.writeHead(200, { 'Content-Type': 'application/json' }); return r.end(JSON.stringify({ juego: 'mapa-supervivencia', jugadores: total })); }
   if (u !== '/' && u !== '/index.html') { r.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); return r.end('No encontrado'); }
   const h = { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache', ETag: tag, Vary: 'Accept-Encoding' };
@@ -378,7 +427,7 @@ function mensaje(c, m) {
   if (m.t === 'entrar') { if (c.sala) return; const nom = limpio(m.nom, 22, ''), pub = m.pub === 1; const p = posicion(m.p); if (!p) return; let cod = typeof m.sala === 'string' ? m.sala.toUpperCase().slice(0, 6) : '';
     if (!cod) { if (salas.size > 300) return c.manda(JSON.stringify({ t: 'no', m: 'Hay demasiadas salas abiertas. Probá en un rato.' })); cod = codigo(); salas.set(cod, Object.assign(nuevaSala(cod, nom, pub), { sem: Number.isInteger(m.sem) && m.sem > 0 && m.sem < 2e9 ? m.sem : 1 + Math.floor(Math.random() * 1e9) })); } else if (!salas.has(cod) && (Object.hasOwn(FIJAS, cod) || (m.re === 1 && salas.size <= 300 && /^[A-Z0-9]{4}$/.test(cod)))) salas.set(cod, Object.assign(nuevaSala(cod, nom, pub), { sem: Object.hasOwn(FIJAS, cod) ? FSEM[cod] : Number.isInteger(m.sem) && m.sem > 0 && m.sem < 2e9 ? m.sem : 0 }));
     const s = salas.get(cod); if (!s) return c.manda(JSON.stringify({ t: 'no', m: 'No existe la sala ' + cod.replace(/[^A-Z0-9]/g, '') + '. Revisá el código.' })); if (s.j.size >= MAX_SALA) return c.manda(JSON.stringify({ t: 'no', m: 'La sala está llena.' }));
-    c.n = (typeof m.n === 'string' ? m.n : '').replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, '').trim().slice(0, 14) || 'Superviviente'; c.p = p; relS(s); c.manda(JSON.stringify({ t: 'hola', id: c.id, sala: cod, sem: s.sem || 0, nom: s.nom, fija: s.fija, j: [...s.j].map(ficha), x: [...s.tal].map(([id, t]) => [id, t.h]), g: [...s.gol].slice(-60).map(([id, g]) => [id, g.l]), o: s.ob.foto(c.u = quien(m.u)), B: ARRANQUE, K: s.ob.fotoK(), b: [...s.ba.values()].map(b => [b.id, b.x, b.z, b.r, b.u.slice(0, 6)]), yo: c.u.slice(0, 6), h: Date.now(), po: s.po || [] })); aTodos(s, { t: 'nuevo', j: ficha(c) }); s.j.add(c); c.sala = s; c.v = 100; c.ata = 0; c.carga = false; c.herido = 0; c.nace = Date.now(); return; }
+    { const cu = leeCu(m.tk); c.n = cu ? cu.n : ('Invitado ' + (typeof m.n === 'string' ? m.n : '').replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, '').trim().slice(0, 5)).trim(); c.cu = cu ? cu.k : null; } c.p = p; relS(s); c.manda(JSON.stringify({ t: 'hola', id: c.id, sala: cod, sem: s.sem || 0, nom: s.nom, fija: s.fija, j: [...s.j].map(ficha), x: [...s.tal].map(([id, t]) => [id, t.h]), g: [...s.gol].slice(-60).map(([id, g]) => [id, g.l]), o: s.ob.foto(c.u = quien(m.u)), B: ARRANQUE, K: s.ob.fotoK(), b: [...s.ba.values()].map(b => [b.id, b.x, b.z, b.r, b.u.slice(0, 6)]), yo: c.u.slice(0, 6), h: Date.now(), po: s.po || [] })); aTodos(s, { t: 'nuevo', j: ficha(c) }); s.j.add(c); c.sala = s; c.v = 100; c.ata = 0; c.carga = false; c.herido = 0; c.nace = Date.now(); return; }
   if (!c.sala) return;
   if (m.t === 'p') { const p = posicion(m.p); if (p && c.v > 0) { c.p = p; c.nuevo = true; } }
   else if (m.t === 'a' && ACC.has(m.n) && c.v > 0) { if (m.n === 'AtaqueRapido' || m.n.startsWith('Puno') || m.n.startsWith('Nada')) { const a = Date.now(); if (a - c.ata < (m.n === 'NadaGolpe' ? 1000 : m.n === 'AtaqueRapido' && herramienta(c) !== 'cuchillo' ? PAUSA : PAUSA_MANO)) return; c.herr = m.n === 'AtaqueRapido' || m.n === 'NadaGolpe' ? herramienta(c) : ''; c.ata = a; c.carga = true; } aTodos(c.sala, { t: 'a', id: c.id, n: m.n }, c); }
