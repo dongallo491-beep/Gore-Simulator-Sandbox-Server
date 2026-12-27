@@ -1,5 +1,16 @@
 {
-  "name": "corrode",
-  "scripts": { "start": "node server.js" },
-  "engines": { "node": ">=18" }
+  "name": "salitre-server",
+  "version": "1.3.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs",
+    "build": "for f in juego-*.tar.gz; do tar -xzf \"$f\"; done"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
 }

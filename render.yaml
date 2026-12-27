@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: salitre
+    runtime: node
+    plan: free
+    buildCommand: npm install --omit=dev && npm run build
+    startCommand: node server.mjs
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: MAX_PLAYERS
+        value: "24"
+# To keep the worlds after a restart you need a paid plan with a disk. Change plan to starter and add this to the service:
+#    disk:
+#      name: worlds
+#      mountPath: /var/data
+#      sizeGB: 1
+# and this under envVars:
+#      - key: DATA_DIR
+#        value: /var/data
