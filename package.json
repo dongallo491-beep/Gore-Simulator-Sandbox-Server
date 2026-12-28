@@ -1,6 +1,6 @@
 {
   "name": "salitre-server",
-  "version": "1.3.0",
+  "version": "0.0.1-alpha",
   "private": true,
   "type": "module",
   "scripts": {
