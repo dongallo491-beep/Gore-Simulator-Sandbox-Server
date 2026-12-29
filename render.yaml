@@ -9,9 +9,12 @@ services:
     envVars:
       - key: NODE_VERSION
         value: "22"
-      - key: MAX_PLAYERS
-        value: "24"
-# To keep the worlds after a restart you need a paid plan with a disk. Change plan to starter and add this to the service:
+      # the worlds are kept in a free database from upstash.com, see README.md
+      - key: UPSTASH_REDIS_REST_URL
+        sync: false
+      - key: UPSTASH_REDIS_REST_TOKEN
+        sync: false
+# The other way to keep the worlds is a paid plan with a disk. Change plan to starter and add this to the service:
 #    disk:
 #      name: worlds
 #      mountPath: /var/data
