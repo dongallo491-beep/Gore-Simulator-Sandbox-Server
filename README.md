@@ -16,3 +16,11 @@ El servidor guarda todo cada 30 segundos, pero el plan gratis de Render borra el
 Para comprobarlo abre `https://TU-SERVIDOR.onrender.com/health`: tiene que decir `"saved":"disk + copy outside"`. No subas el token al repositorio.
 
 La otra forma es un plan pago con disco (ver `render.yaml`).
+
+## Que los servidores sigan encendidos sin jugadores
+
+El plan gratis de Render apaga el servicio tras 15 minutos sin visitas. Este servidor se visita solo cada 10 minutos para que eso no pase, y los mundos siguen andando vacíos: el día avanza y los hornos y máquinas encendidos trabajan. Si igual se apaga, al volver calcula lo que habría pasado (hasta un día).
+
+- Un servicio encendido todo el mes usa unas 744 de las 750 horas gratis de Render. Ten **un solo** servicio gratis en la cuenta; si se acaban las horas, Render lo suspende hasta el mes siguiente.
+- `/health` muestra en `"up"` cuántos segundos lleva encendido.
+- Para desactivar las visitas: variable `DESPIERTO` con valor `0`.
