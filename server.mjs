@@ -148,6 +148,7 @@ function profile(id, d) {
   const n = typeof d.n === 'string' ? d.n.slice(0, 20) : ''; if (!n) return null; let A = ACC.get(id); const first = !A, seen = A?.n.includes(n), C = num(d.C, 0, 1e7), X = num(d.X, 0, 1e10);
   if (!A) { if (ACC.size >= 50000) return null; A = { coins: C, xp: X, own: [], srv: [], fav: [], gorro: '', dis: {}, n: [] }; } else if (!seen && d.ab) { A.coins = Math.max(A.coins, C); A.xp = Math.max(A.xp, X); } else if (!seen) { A.coins = num(A.coins + num(d.c, -1e7, 1e7), 0, 1e7); A.xp = num(A.xp + num(d.x, -1e10, 1e10), 0, 1e10); }
   A.own = join2(A.own, d.own, 400); A.srv = join2(A.srv, d.srv, 200); A.fav = join2([], d.fav, 60); const l = d.look; if ((first || d.lk) && l && typeof l === 'object') { A.gorro = ids([l.gorro], 1)[0] || ''; if (typeof l.nick === 'string' && clean(l.nick, 18)) A.nick = clean(l.nick, 18); if (l.dis && typeof l.dis === 'object') A.dis = Object.fromEntries(Object.entries(l.dis).filter(([k, v]) => ids([k], 1).length && k !== '__proto__' && (v === '' || ids([v], 1).length)).slice(0, 60)); }
+  /* a nickname the account did not have is kept even if nothing changed lately */ if (!A.nick && typeof d.look?.nick === 'string' && clean(d.look.nick, 18)) A.nick = clean(d.look.nick, 18);
   if (!seen) A.n = [...A.n, n].slice(-12); A.at = Date.now(); if (A.own.length || A.coins >= 1 || A.nick || ACC.has(id)) { ACC.set(id, A); accNew = true; } const { n: _, at, ...o } = A; return { ...o, n };
 }
 // ---------- photos and notices, in social.json. The photos go apart, one file each
